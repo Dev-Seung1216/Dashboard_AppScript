@@ -1,0 +1,845 @@
+<script>
+/**
+ * DashboardApp Namespace
+ */
+const DashboardApp = {
+    // --- 1. State ---
+    state: {
+        allData: [],     // 서버에서 가져온 전체 데이터
+        filteredData: [], // 필터 적용된 데이터
+        
+        visibleCount: 20, // 현재 보여줄 개수 (더보기 누르면 증가)
+        itemsIncrement: 20, // 더보기 한 번에 추가할 개수
+
+        charts: {},
+        viewMode: 'dashboard',
+        
+        filters: {
+            search: '',
+            store: 'all',
+            scoreMin: 1,
+            scoreMax: 5,
+            sentiment: 'all',
+            topic: 'all',
+            unansweredOnly: false,
+            dateStart: '',
+            dateEnd: ''
+        },
+        
+        replyingToId: null,
+        isLoading: true
+    },
+
+    // --- 2. Initialization ---
+    init: function() {
+        // 로고 이미지 주입
+        const logoData = logo_data;
+
+        const logoEl = document.getElementById('sidebar-logo');
+
+        if(logoEl && logoData) logoEl.src = logoData;
+
+        const tbody = document.getElementById('reviewTableBody');
+        if(tbody) tbody.innerHTML = '<tr><td colspan="5" class="px-6 py-8 text-center text-slate-400"><i class="fas fa-spinner fa-spin mr-2"></i>데이터 로딩 중...</td></tr>';
+
+        if (typeof google !== 'undefined' && google.script) {
+            google.script.run
+                .withSuccessHandler(this.onDataLoaded.bind(this))
+                .withFailureHandler(this.onDataError.bind(this))
+                .getReviewData();
+        } else {
+            console.warn("Google Script not detected.");
+            this.onDataError("No connection"); 
+        }
+    },
+
+    onDataLoaded: function(jsonString) {
+        let rawData;
+        try {
+            rawData = JSON.parse(jsonString);
+        } catch(e) {
+            rawData = [];
+        }
+
+        if (!rawData || rawData.length === 0) {
+            this.state.allData = [];
+        } else {
+            if (Array.isArray(rawData[0])) {
+                this.state.allData = this.processSheetData(rawData);
+            } else {
+                this.state.allData = rawData;
+            }
+        }
+        
+        this.state.isLoading = false;
+
+        // 최신순 정렬
+        this.state.allData.sort((a, b) => new Date(b.at) - new Date(a.at));
+        this.state.filteredData = this.state.allData;
+        
+        this.updateKPIs(this.state.allData);
+        this.renderCharts(this.state.allData);
+
+       
+
+        this.setView('dashboard');
+        this.setupEventListeners();
+    },
+
+    onDataError: function(error) {
+        console.error("Error:", error);
+        alert("데이터 로드 실패");
+        this.state.isLoading = false;
+        const tbody = document.getElementById('reviewTableBody');
+        if(tbody) tbody.innerHTML = '<tr><td colspan="5" class="px-6 py-8 text-center text-red-400">데이터를 불러올 수 없습니다.</td></tr>';
+    },
+
+    // --- Functions ---
+    
+    loadMore: function() {
+        this.state.visibleCount += this.state.itemsIncrement;
+        this.renderTable(this.state.filteredData);
+    },
+
+    triggerRefresh: function() {
+        if(!confirm("최신 데이터를 동기화하시겠습니까?")) return;
+        
+        let icon = document.getElementById('refresh-icon');
+        if(icon) icon.classList.add('fa-spin');
+        
+        google.script.run
+            .withSuccessHandler((isSuccess) => {
+                icon = document.getElementById('refresh-icon'); 
+                if(icon) icon.classList.remove('fa-spin');
+                
+                if (isSuccess) { 
+                    alert("동기화 완료"); 
+                    this.init(); 
+                } else { 
+                    alert("동기화 실패"); 
+                }
+            })
+            .withFailureHandler((err) => {
+                icon = document.getElementById('refresh-icon'); 
+                if(icon) icon.classList.remove('fa-spin');
+                
+                alert("시스템 에러: " + err);
+            })
+            .callRefreshWebhook();
+    },
+
+    processSheetData: function(rows) {
+        // 헤더 제외 (slice(1))
+        return rows.slice(1).map(row => {
+            let dateStr = row[5];
+            if (dateStr instanceof Date || (typeof dateStr === 'string' && dateStr.includes('T'))) {
+                const d = new Date(dateStr);
+                const year = d.getFullYear();
+                const month = String(d.getMonth() + 1).padStart(2, '0');
+                const day = String(d.getDate()).padStart(2, '0');
+                dateStr = `${year}-${month}-${day}`;
+            } else if (typeof dateStr === 'string') {
+                dateStr = dateStr.split('T')[0];
+            }
+
+            return {
+                id: String(row[0]),
+                title: String(row[1] || ''),
+                userName: String(row[2]),
+                content: String(row[3]),
+                score: Number(row[4]),
+                at: dateStr,
+                replyContent: String(row[6] || ''),
+                platform: String(row[7]),
+                sentiment: String(row[8]),
+                topic: String(row[9]),
+                aiRecommend: String(row[10] || ''),
+                slackTs: row[11].replace("`","")
+            };
+        });
+    },
+
+    getTopicColor: function(topic) {
+        const map = {
+            '칭찬': 'bg-green-100 text-green-700',
+            '에러': 'bg-red-100 text-red-700',
+            '기능 개선': 'bg-yellow-100 text-yellow-700',
+            '질문': 'bg-blue-100 text-blue-700',
+            'UI': 'bg-purple-100 text-purple-700',
+            '기타': 'bg-slate-100 text-slate-600'
+        };
+        return map[topic] || 'bg-slate-100 text-slate-600';
+    },
+    
+    getTopicChartColor: function(topic) {
+        const map = {
+            '칭찬': '#22c55e',
+            '에러': '#ef4444',
+            '기능 개선': '#eab308',
+            '질문': '#3b82f6',
+            'UI': '#a855f7',
+            '기타': '#94a3b8'
+        };
+        return map[topic] || '#cbd5e1';
+    },
+
+    setView: function(mode) {
+        this.state.viewMode = mode;
+        const ids = ['dashboard-widgets', 'review-section', 'ai-reply-view'];
+        const navs = ['nav-dashboard', 'nav-all', 'nav-ai-reply'];
+
+        // 1. 모든 섹션 숨김
+        ids.forEach(id => document.getElementById(id).classList.add('hidden'));
+        
+        // 2. 선택된 섹션 표시
+        if (mode === 'dashboard') {
+            document.getElementById('dashboard-widgets').classList.remove('hidden');
+            document.getElementById('review-section').classList.remove('hidden');
+            document.getElementById('search-container').classList.add('hidden');
+            document.getElementById('filter-container').classList.add('hidden');
+            document.getElementById('review-list-title').innerText = "최근 리뷰 목록 (Top 5)";
+            document.getElementById('table-footer').classList.remove('hidden');
+            document.getElementById('btn-load-more').classList.add('hidden');
+            document.getElementById('btn-view-all-link').classList.remove('hidden');
+            
+            // 데이터 렌더링
+            const sorted = [...this.state.allData].sort((a, b) => new Date(b.at) - new Date(a.at));
+            this.renderTable(sorted.slice(0, 5));
+
+        } else if (mode === 'all') {
+            document.getElementById('review-section').classList.remove('hidden');
+            document.getElementById('search-container').classList.remove('hidden');
+            document.getElementById('filter-container').classList.remove('hidden');
+            document.getElementById('review-list-title').innerText = "모든 리뷰 관리";
+            document.getElementById('table-footer').classList.remove('hidden');
+            document.getElementById('btn-view-all-link').classList.add('hidden');
+            
+            this.applyFilters();
+            
+        } else if (mode === 'ai-reply') {
+            // [추가] AI Reply Comment View
+            document.getElementById('ai-reply-view').classList.remove('hidden');
+            this.renderAiReplyView();
+        }
+
+        // 3. 네비게이션 스타일 업데이트
+        navs.forEach(navId => {
+            const nav = document.getElementById(navId);
+            if (mode === navId.replace('nav-', '')) { // nav-all -> all
+                nav.classList.add('bg-brand-600', 'text-white');
+                nav.classList.remove('hover:bg-slate-800', 'text-slate-400');
+            } else {
+                nav.classList.remove('bg-brand-600', 'text-white');
+                nav.classList.add('hover:bg-slate-800', 'text-slate-400');
+            }
+        });
+    },
+
+    // [추가] AI 추천 답변 리스트 렌더링 (사이드바 메뉴용)
+    renderAiReplyView: function() {
+        const container = document.getElementById('ai-reply-container');
+        container.innerHTML = '';
+
+        const targets = this.state.allData.filter(r => !r.replyContent);
+        
+        if (targets.length === 0) {
+            container.innerHTML = `
+                <div class="flex flex-col items-center justify-center p-12 bg-white rounded-xl border border-slate-200">
+                    <div class="w-16 h-16 bg-slate-100 rounded-full flex items-center justify-center mb-4 text-slate-400 text-3xl">🎉</div>
+                    <p class="text-slate-500 font-medium">모든 리뷰에 답변이 완료되었습니다!</p>
+                </div>`;
+            return;
+        }
+
+        targets.forEach(item => {
+            const card = document.createElement('div');
+            card.className = "bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col md:flex-row";
+            
+            let stars = ''; for(let i=0; i<5; i++) { stars += i < item.score ? '<i class="fas fa-star text-yellow-400 text-xs"></i>' : '<i class="far fa-star text-slate-300 text-xs"></i>'; }
+            const platIcon = item.platform === 'AppStore' ? '<i class="fab fa-apple text-lg"></i>' : '<i class="fab fa-google-play text-lg"></i>';
+            const topicClass = this.getTopicColor(item.topic);
+            
+            const hasRec = item.aiRecommend && item.aiRecommend.length > 0;
+            const initialText = hasRec ? item.aiRecommend : "";
+            const placeholder = hasRec ? "" : "AI 추천 답변이 없습니다. 직접 입력하거나 AI 생성을 누르세요.";
+            
+            card.innerHTML = `
+                <div class="w-full md:w-1/2 p-6 border-b md:border-b-0 md:border-r border-slate-100 bg-slate-50/50">
+                    <div class="flex justify-between items-start mb-3">
+                        <div class="flex items-center gap-2 text-slate-500">
+                            ${platIcon}
+                            <span class="text-xs font-bold bg-white border border-slate-200 px-2 py-0.5 rounded">${item.at}</span>
+                        </div>
+                        <div class="flex">${stars}</div>
+                    </div>
+                    <h4 class="font-bold text-slate-800 text-sm mb-1">${item.userName}</h4>
+                    <p class="text-sm text-slate-600 mb-4 whitespace-pre-wrap">${item.content}</p>
+                    <div class="flex gap-2">
+                        <span class="px-2 py-0.5 ${topicClass} rounded text-[10px] font-bold">${item.topic}</span>
+                        <span class="px-2 py-0.5 bg-white border border-slate-200 text-slate-500 rounded text-[10px] font-bold">${item.sentiment}</span>
+                    </div>
+                </div>
+
+                <div class="w-full md:w-1/2 p-6 flex flex-col relative">
+                    <div class="flex justify-between items-center mb-2">
+                        <label class="text-xs font-bold text-brand-600 uppercase flex items-center">
+                            <i class="fas fa-magic mr-1.5"></i> 
+                            ${hasRec ? 'AI Recommended Reply' : 'Reply'}
+                        </label>
+                    </div>
+                    
+                    <div class="relative w-full flex-1">
+                        <textarea id="ai-reply-text-${item.id}" rows="5" 
+                            class="w-full h-full border border-slate-200 rounded-lg p-3 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none bg-slate-50 focus:bg-white transition-colors"
+                            placeholder="${placeholder}">${initialText}</textarea>
+                            
+                        <!-- 로딩 스피너 (각 카드별) -->
+                        <div id="ai-loading-${item.id}" class="absolute inset-0 bg-white/80 flex flex-col items-center justify-center hidden">
+                            <i class="fas fa-magic fa-spin text-brand-500 text-xl mb-2"></i>
+                            <span class="text-xs text-brand-600 font-bold">생성 중...</span>
+                        </div>
+                    </div>
+                    
+                    <div class="mt-4 flex justify-end gap-2">
+                        <!-- [추가] 카드용 AI 생성 버튼 -->
+                        <button onclick="DashboardApp.generateQuickAIResponse('${item.id}')" 
+                                class="px-3 py-2 bg-gradient-to-r from-violet-500 to-fuchsia-500 hover:from-violet-600 hover:to-fuchsia-600 text-white rounded-lg text-xs font-bold shadow-sm transition flex items-center">
+                            <i class="fas fa-magic mr-1"></i> AI 생성
+                        </button>
+                        
+                        <button onclick="DashboardApp.submitQuickReply('${item.id}')" 
+                                class="px-4 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-sm font-bold shadow-sm transition-colors flex items-center">
+                            <i class="fas fa-paper-plane mr-2"></i> 등록
+                        </button>
+                    </div>
+                </div>
+            `;
+            container.appendChild(card);
+        });
+    },
+
+    // [추가] 빠른 답변 등록 (Reply Comment 뷰용)
+    submitQuickReply: function(id) {
+        const textarea = document.getElementById(`ai-reply-text-${id}`);
+        const text = textarea.value;
+        if(!text) return alert("내용을 입력해주세요.");
+        
+        if(!confirm("이 내용으로 답변을 등록하시겠습니까?")) return;
+
+        // 버튼 로딩 처리 (간단히)
+        textarea.disabled = true;
+        
+        // 현재 리뷰 데이터 찾기
+        const currentReview = this.state.allData.find(r => r.id === id);
+        const platform = currentReview ? currentReview.platform : 'Unknown';
+        const ts = currentReview.slackTs;
+        google.script.run
+            .withSuccessHandler((isSuccess) => {
+                if (isSuccess) {
+                    // 데이터 업데이트
+                    const idx = this.state.allData.findIndex(r => r.id === id);
+                    if(idx > -1) this.state.allData[idx].replyContent = text;
+                    
+                    alert("등록되었습니다.");
+                    this.renderAiReplyView(); // 목록 갱신 (등록된건 사라짐)
+                    this.updateKPIs(this.state.allData); // 뱃지 등 갱신
+                    this.init();
+                } else {
+                    alert("실패했습니다.");
+                    textarea.disabled = false;
+                }
+            })
+            .submitReplyWebhook(id, text, platform, ts);
+    },
+
+    updateKPIs: function(data) {
+        const total = data.length;
+        if (total === 0) return;
+
+        const avgScore = (data.reduce((acc, curr) => acc + curr.score, 0) / total).toFixed(1);
+        const positiveCount = data.filter(r => r.sentiment === '긍정').length;
+        const positiveRate = total > 0 ? Math.round((positiveCount / total) * 100) : 0;
+        
+        const repliedCount = data.filter(r => r.replyContent && r.replyContent.trim() !== '').length;
+        const replyRate = total > 0 ? Math.round((repliedCount / total) * 100) : 0;
+        const unanswered = total - repliedCount;
+
+        document.getElementById('kpi-total').innerText = total.toLocaleString();
+        document.getElementById('kpi-score').innerText = avgScore;
+        document.getElementById('kpi-sentiment').innerText = `${positiveRate}%`;
+        document.getElementById('kpi-sentiment-bar').style.width = `${positiveRate}%`;
+        document.getElementById('kpi-reply').innerText = `${replyRate}%`;
+        document.getElementById('kpi-unanswered').innerText = unanswered.toLocaleString();
+
+        // 전일 대비 증감
+        const today = new Date();
+        const yesterday = new Date(today);
+        yesterday.setDate(today.getDate() - 1);
+        
+        const formatDate = (date) => {
+            const y = date.getFullYear();
+            const m = String(date.getMonth() + 1).padStart(2, '0');
+            const d = String(date.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        };
+        const yesterdayStr = formatDate(yesterday);
+        const yesterdayCount = data.filter(r => r.at === yesterdayStr).length;
+
+        const diffEl = document.getElementById('kpi-total-diff');
+        if (diffEl) {
+            if (yesterdayCount > 0) {
+                diffEl.className = 'mt-4 flex items-center text-xs text-green-600 font-medium';
+                diffEl.innerHTML = `<i class="fas fa-arrow-up mr-1"></i> 전일 대비 ${yesterdayCount}건 증가`;
+            } else {
+                diffEl.className = 'mt-4 flex items-center text-xs text-slate-400 font-medium';
+                diffEl.innerHTML = `<i class="fas fa-minus mr-1"></i> 전일 대비 변동 없음`;
+            }
+        }
+    },
+
+    renderCharts: function(data) {
+        if (this.state.charts.trend) this.state.charts.trend.destroy();
+        if (this.state.charts.platform) this.state.charts.platform.destroy();
+        if (this.state.charts.topic) this.state.charts.topic.destroy();
+
+        const colorIOS = '#1C1C1E';
+        const colorAndroid = '#01875F';
+
+        // Trend Chart
+        const labels = [];
+        const today = new Date();
+        for (let i = 6; i >= 0; i--) {
+            const d = new Date();
+            d.setDate(today.getDate() - i);
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            labels.push(`${y}-${m}-${day}`);
+        }
+        
+        const iosCounts = labels.map(date => data.filter(d => d.at === date && d.platform === 'AppStore').length);
+        const androidCounts = labels.map(date => data.filter(d => d.at === date && d.platform === 'PlayStore').length);
+
+        const ctxTrend = document.getElementById('trendChart').getContext('2d');
+        this.state.charts.trend = new Chart(ctxTrend, {
+            type: 'bar',
+            data: {
+                labels: labels.map(d => d.slice(5)),
+                datasets: [
+                    { label: 'App Store', data: iosCounts, backgroundColor: colorIOS, borderRadius: 2 },
+                    { label: 'Play Store', data: androidCounts, backgroundColor: colorAndroid, borderRadius: 2 }
+                ]
+            },
+            options: {
+                responsive: true, 
+                maintainAspectRatio: false, 
+                plugins: { legend: { position: 'bottom' } }, 
+                scales: { y: { beginAtZero: true, ticks: { stepSize: 1, precision: 0 } }, x: { grid: { display: false } } } 
+            }
+        });
+
+        // Platform Chart
+        const iosTotal = data.filter(d => d.platform === 'AppStore').length;
+        const androidTotal = data.filter(d => d.platform === 'PlayStore').length;
+        const ctxPlat = document.getElementById('platformChart').getContext('2d');
+        this.state.charts.platform = new Chart(ctxPlat, {
+            type: 'doughnut',
+            data: {
+                labels: ['App Store', 'Play Store'],
+                datasets: [{ data: [iosTotal, androidTotal], backgroundColor: [colorIOS, colorAndroid], borderWidth: 0 }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, cutout: '70%', plugins: { legend: { position: 'right' } } }
+        });
+
+        // Topic Chart
+        const topics = {};
+        data.forEach(d => { const k = d.topic || '기타'; topics[k] = (topics[k] || 0) + 1; });
+        const sortedTopics = Object.entries(topics).sort((a, b) => b[1] - a[1]);
+        const topicLabels = sortedTopics.map(item => item[0]);
+        const topicData = sortedTopics.map(item => item[1]);
+        const topicColors = topicLabels.map(label => this.getTopicChartColor(label));
+        const ctxTopic = document.getElementById('topicChart').getContext('2d');
+        this.state.charts.topic = new Chart(ctxTopic, {
+            type: 'bar',
+            data: {
+                labels: topicLabels,
+                datasets: [{ label: 'Reviews', data: topicData, backgroundColor: topicColors, borderRadius: 4, barThickness: 10 }]
+            },
+            options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { display: false }, y: { grid: { display: false } } } }
+        });
+    },
+
+    setFilter: function(key, value) {
+        this.state.filters[key] = value;
+        if (key === 'store') {
+            document.querySelectorAll('.filter-store').forEach(btn => {
+                btn.classList.remove('active', 'bg-slate-100', 'font-bold');
+                if (btn.innerText === (value === 'all' ? '전체' : value)) {
+                    btn.classList.add('active', 'bg-slate-100', 'font-bold');
+                }
+            });
+        }
+        this.applyFilters();
+    },
+
+    validateScoreRange: function(changedType) {
+        const minEl = document.getElementById('filter-score-min'); 
+        const maxEl = document.getElementById('filter-score-max');
+        let min = parseInt(minEl.value); 
+        let max = parseInt(maxEl.value);
+        if (min > max) { 
+            if (changedType === 'min') { max = min; maxEl.value = max; } 
+            else { min = max; minEl.value = min; } 
+        }
+        this.applyFilters();
+    },
+
+    toggleUnanswered: function() {
+        this.state.filters.unansweredOnly = !this.state.filters.unansweredOnly;
+        const btn = document.getElementById('btn-unanswered'); 
+        const icon = document.getElementById('icon-unanswered');
+        
+        if (this.state.filters.unansweredOnly) { 
+            btn.classList.add('bg-red-50', 'border-red-200', 'text-red-600'); 
+            icon.classList.remove('far', 'fa-square'); 
+            icon.classList.add('fas', 'fa-check-square'); 
+        } else { 
+            btn.classList.remove('bg-red-50', 'border-red-200', 'text-red-600'); 
+            icon.classList.remove('fas', 'fa-check-square'); 
+            icon.classList.add('far', 'fa-square'); 
+        }
+        this.applyFilters();
+    },
+
+    resetFilters: function(triggerApply = true) {
+        this.state.filters = { 
+            search: '', store: 'all', scoreMin: 1, scoreMax: 5, 
+            sentiment: 'all', topic: 'all', unansweredOnly: false, 
+            dateStart: '', dateEnd: '' 
+        };
+        
+        document.getElementById('searchInput').value = ''; 
+        document.getElementById('filter-sentiment').value = 'all'; 
+        document.getElementById('filter-topic').value = 'all'; 
+        document.getElementById('filter-score-min').value = 1; 
+        document.getElementById('filter-score-max').value = 5;
+        document.getElementById('filter-date-start').value = ''; 
+        document.getElementById('filter-date-end').value = '';
+        
+        document.querySelectorAll('.filter-store').forEach(btn => btn.classList.remove('active', 'bg-slate-100', 'font-bold')); 
+        document.querySelector('.filter-store').classList.add('active', 'bg-slate-100', 'font-bold');
+        
+        const uBtn = document.getElementById('btn-unanswered'); 
+        const uIcon = document.getElementById('icon-unanswered'); 
+        uBtn.classList.remove('bg-red-50', 'border-red-200', 'text-red-600'); 
+        uIcon.className = 'far fa-square mr-2 text-slate-400';
+        
+        if (triggerApply) this.applyFilters();
+    },
+
+    applyFilters: function() {
+        let sourceData = this.state.allData;
+        
+        if (this.state.viewMode !== 'dashboard') {
+            this.state.filters.scoreMin = parseInt(document.getElementById('filter-score-min').value);
+            this.state.filters.scoreMax = parseInt(document.getElementById('filter-score-max').value);
+            this.state.filters.sentiment = document.getElementById('filter-sentiment').value;
+            this.state.filters.topic = document.getElementById('filter-topic').value;
+            this.state.filters.search = document.getElementById('searchInput').value.toLowerCase();
+            this.state.filters.dateStart = document.getElementById('filter-date-start').value;
+            this.state.filters.dateEnd = document.getElementById('filter-date-end').value;
+
+            const f = this.state.filters;
+            
+            sourceData = sourceData.filter(item => {
+                if (f.search && !item.content.toLowerCase().includes(f.search) && !item.userName.toLowerCase().includes(f.search)) return false;
+                if (f.store !== 'all' && item.platform !== f.store) return false;
+                if (f.unansweredOnly && item.replyContent) return false;
+                if (f.sentiment !== 'all' && item.sentiment !== f.sentiment) return false;
+                if (f.topic !== 'all' && item.topic !== f.topic) return false;
+                if (item.score < f.scoreMin || item.score > f.scoreMax) return false;
+                if (f.dateStart && item.at < f.dateStart) return false;
+                if (f.dateEnd && item.at > f.dateEnd) return false;
+                return true;
+            });
+            this.state.visibleCount = 20;
+        } else {
+            sourceData = sourceData.slice(0, 5);
+        }
+
+        this.state.filteredData = sourceData;
+        this.renderTable(sourceData);
+    },
+
+    renderTable: function(data) {
+        const tbody = document.getElementById('reviewTableBody');
+        tbody.innerHTML = '';
+
+        if (!data || data.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" class="px-6 py-8 text-center text-slate-400">조건에 맞는 리뷰가 없습니다.</td></tr>';
+            document.getElementById('btn-load-more').classList.add('hidden');
+            return;
+        }
+
+        const itemsToShow = data.slice(0, this.state.visibleCount);
+        
+        itemsToShow.forEach((item,index) => {
+            const tr = document.createElement('tr');
+            tr.className = 'review-row border-b border-slate-100 last:border-0 hover:bg-slate-50 transition';
+            
+            const platIcon = item.platform === 'AppStore' 
+                ? '<i class="fab fa-apple text-xl text-[#1C1C1E]"></i>' 
+                : '<i class="fab fa-google-play text-xl text-[#01875F]"></i>';
+
+            let stars = '';
+            for(let i=0; i<5; i++) {
+                stars += i < item.score 
+                    ? '<i class="fas fa-star text-yellow-400 text-xs"></i>' 
+                    : '<i class="far fa-star text-slate-300 text-xs"></i>';
+            }
+
+            const isReplied = item.replyContent && item.replyContent.length > 0;
+            const statusBadge = isReplied 
+                ? `<span class="inline-flex items-center px-2 py-1 rounded text-xs font-medium bg-slate-100 text-slate-500"><i class="fas fa-check mr-1"></i> 완료</span>`
+                : `<button onclick="DashboardApp.openReplyModal('${item.id}')" class="inline-flex items-center px-3 py-1.5 border border-brand-200 rounded text-xs font-medium text-brand-600 bg-white hover:bg-brand-50 transition shadow-sm">답변하기</button>`;
+
+            const sentimentColor = item.sentiment === '긍정' ? 'bg-green-100 text-green-700' : (item.sentiment === '부정' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700');
+            const topicClass = this.getTopicColor(item.topic);
+
+            const contentLimit = 60;
+            let contentHtml = '';
+            if (item.content.length > contentLimit) {
+                contentHtml = `
+                    <div class="relative group">
+                        <p id="content-${item.id}" class="text-slate-600 line-clamp-2 text-sm transition-all duration-200 break-keep">
+                            ${item.content}
+                        </p>
+                        <button id="btn-more-${item.id}" 
+                                onclick="DashboardApp.toggleContent('${item.id}')" 
+                                class="text-xs text-brand-500 font-bold mt-1 hover:underline focus:outline-none">
+                            더보기
+                        </button>
+                    </div>
+                `;
+            } else {
+                contentHtml = `<p class="text-slate-600 text-sm break-keep">${item.content}</p>`;
+            }
+
+            const rowNumber = index + 1;
+
+            tr.innerHTML = `
+                <td class="px-6 py-4 align-top">
+                    <div class="flex items-center gap-3">
+                        <span class="text-slate-400 font-bold text-xs w-4 text-right">${rowNumber}</span>
+                        ${platIcon}
+                    </div>
+                </td>
+                <td class="px-6 py-4 align-top">
+                    <div class="font-bold text-slate-800">${item.userName}</div>
+                    <div class="text-xs text-slate-400">${item.at}</div>
+                </td>
+                <td class="px-6 py-4 align-top">
+                    <div class="flex">${stars}</div>
+                    <div class="text-xs font-bold text-slate-700 mt-1">${item.score}.0</div>
+                </td>
+                <td class="px-6 py-4 align-top w-[40%]">
+                    ${item.title ? `<div class="font-bold text-xs text-slate-800 mb-1">${item.title}</div>` : ''}
+                    ${contentHtml}
+                    <div class="mt-2 flex items-center">
+                        <span class="px-2 py-0.5 ${topicClass} rounded text-[10px] font-bold mr-1">${item.topic}</span>
+                        <span class="px-2 py-0.5 ${sentimentColor} rounded text-[10px] font-bold">${item.sentiment}</span>
+                    </div>
+                </td>
+                <td class="px-6 py-4 align-top text-right">${statusBadge}</td>
+            `;
+            tbody.appendChild(tr);
+        });
+
+        const loadMoreBtn = document.getElementById('btn-load-more');
+        const viewAllLink = document.getElementById('btn-view-all-link');
+
+        if (this.state.viewMode === 'dashboard') {
+            if(loadMoreBtn) loadMoreBtn.classList.add('hidden');
+            if(viewAllLink) viewAllLink.classList.remove('hidden');
+        } else {
+            if(viewAllLink) viewAllLink.classList.add('hidden');
+            if (this.state.visibleCount < data.length) {
+                if(loadMoreBtn) loadMoreBtn.classList.remove('hidden');
+            } else {
+                if(loadMoreBtn) loadMoreBtn.classList.add('hidden');
+            }
+        }
+    },
+
+    toggleContent: function(id) {
+        const contentEl = document.getElementById(`content-${id}`); const btnEl = document.getElementById(`btn-more-${id}`);
+        if (contentEl.classList.contains('line-clamp-2')) { contentEl.classList.remove('line-clamp-2'); btnEl.innerText = '접기'; } else { contentEl.classList.add('line-clamp-2'); btnEl.innerText = '더보기'; }
+    },
+
+    setupEventListeners: function() { 
+        document.getElementById('searchInput').addEventListener('input', (e) => { this.applyFilters(); });
+        
+        const today = new Date().toISOString().split('T')[0];
+        const startInput = document.getElementById('filter-date-start');
+        const endInput = document.getElementById('filter-date-end');
+        
+        // 공통 핸들러: 날짜 변경 시 유효성 검사 및 필터 적용
+        const handleDateChange = (e) => {
+            // 1. 미래 날짜 제한
+            if (e.target.value > today) {
+                alert("오늘 이후의 날짜는 선택할 수 없습니다.");
+                e.target.value = today;
+            }
+
+            // 2. 시작일 > 종료일일 경우 자동 보정 (Range Check)
+            const startVal = startInput.value;
+            const endVal = endInput.value;
+
+            if (startVal && endVal) {
+                if (startVal > endVal) {
+                    // 만약 시작일을 변경했는데 종료일보다 늦다면 -> 종료일을 시작일에 맞춤
+                    if (e.target.id === 'filter-date-start') {
+                        endInput.value = startVal;
+                    } 
+                    // 만약 종료일을 변경했는데 시작일보다 빠르다면 -> 시작일을 종료일에 맞춤
+                    else {
+                        startInput.value = endVal;
+                    }
+                }
+            }
+            this.applyFilters();
+        };
+
+        if (startInput) {
+            startInput.setAttribute('max', today);
+            startInput.addEventListener('change', handleDateChange);
+        }
+        if (endInput) {
+            endInput.setAttribute('max', today);
+            endInput.addEventListener('change', handleDateChange);
+        }
+    },
+    
+    openReplyModal: function(id) {
+        this.state.replyingToId = id;
+        const review = this.state.allData.find(r => r.id === id); // allData 사용
+        if (!review) return alert("데이터 없음");
+        
+        document.getElementById('modalReviewText').innerText = review.content;
+        const textarea = document.getElementById('replyTextarea');
+
+        if (review.aiRecommend) {
+            textarea.value = review.aiRecommend;
+        } else {
+            textarea.value = '';
+        }
+        
+        document.getElementById('replyModal').classList.remove('hidden');
+        setTimeout(() => {
+            document.getElementById('replyModalContent').classList.remove('scale-95', 'opacity-0');
+            document.getElementById('replyModalContent').classList.add('scale-100', 'opacity-100');
+        }, 10);
+    },
+
+    closeModal: function() { 
+        const content = document.getElementById('replyModalContent'); 
+        content.classList.remove('scale-100', 'opacity-100'); 
+        content.classList.add('scale-95', 'opacity-0'); 
+        setTimeout(() => { 
+            document.getElementById('replyModal').classList.add('hidden'); 
+        }, 200); 
+    },
+
+
+    submitReply: function() { 
+        const text = document.getElementById('replyTextarea').value; 
+        if (!text) return alert("내용을 입력해주세요."); 
+        
+        const submitBtn = document.querySelector('#replyModal button[onclick*="submitReply"]'); 
+        if (submitBtn) { 
+            submitBtn.innerText = "저장 중..."; 
+            submitBtn.disabled = true; 
+        } 
+        
+        const currentReview = this.state.allData.find(r => r.id === this.state.replyingToId); 
+        const platform = currentReview ? currentReview.platform : 'Unknown'; 
+        const ts = currentReview.slackTs || "Error";
+        google.script.run
+            .withSuccessHandler((isSuccess) => { 
+                if (isSuccess) { 
+                    const reviewIndex = this.state.allData.findIndex(r => r.id === this.state.replyingToId); 
+                    if (reviewIndex > -1) { 
+                        this.state.allData[reviewIndex].replyContent = text; 
+                        this.updateKPIs(this.state.allData); 
+                        this.setView(this.state.viewMode); 
+                        this.init()
+                    } 
+                    this.closeModal(); 
+                    alert("답변이 등록되었습니다."); 
+                } else { 
+                    alert("저장에 실패했습니다."); 
+                } 
+                if (submitBtn) { 
+                    submitBtn.innerText = "답변 등록"; 
+                    submitBtn.disabled = false; 
+                } 
+            })
+            .submitReplyWebhook(this.state.replyingToId, text, platform,ts); 
+    },
+
+    generateAIResponse: function() { 
+        const reviewData = this.state.allData.find(r => r.id === this.state.replyingToId); 
+        const textarea = document.getElementById('replyTextarea'); 
+        const loading = document.getElementById('ai-loading'); 
+        
+        if (!reviewData) return alert("리뷰 데이터를 찾을 수 없습니다."); 
+        loading.classList.remove('hidden'); 
+        textarea.disabled = true; 
+        textarea.value = "";
+
+        google.script.run
+            .withSuccessHandler((response) => { 
+                textarea.value = response; 
+                textarea.disabled = false;
+                loading.classList.add('hidden'); 
+            })
+            .withFailureHandler((error) => { 
+                console.error("AI Error:", error); 
+                alert("AI 답변 생성에 실패했습니다."); 
+                textarea.disabled = false; 
+                loading.classList.add('hidden'); 
+            })
+            .callAIWebhook(reviewData); 
+    },
+
+    // [추가] 카드 뷰용 AI 답변 생성
+    generateQuickAIResponse: function(id) {
+        const reviewData = this.state.allData.find(r => r.id === id);
+        const textarea = document.getElementById(`ai-reply-text-${id}`);
+        const loading = document.getElementById(`ai-loading-${id}`);
+
+        if (!reviewData) return alert("데이터 없음");
+
+        loading.classList.remove('hidden');
+        textarea.disabled = true;
+
+        google.script.run
+            .withSuccessHandler((response) => {
+                textarea.value = response.reply;
+                reviewData.aiRecommend = response.reply;
+                textarea.disabled = false;
+                loading.classList.add('hidden');
+            })
+            .withFailureHandler((error) => {
+                alert("AI 생성 실패");
+                textarea.disabled = false;
+                loading.classList.add('hidden');
+            })
+            .callAIWebhook(reviewData);
+    },
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    DashboardApp.init();
+});
+</script>

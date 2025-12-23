@@ -1,0 +1,107 @@
+<!-- Tailwind Config -->
+<script>
+    tailwind.config = {
+        theme: {
+            extend: {
+                fontFamily: {
+                    // [변경] Cafe24Surround를 기본 산스 폰트로 최우선 적용
+                    sans: ['"Pretendard"', '"Noto Sans KR"', 'sans-serif'],
+                },
+                colors: {
+                    brand: {
+                        50: '#f0f9ff',
+                        100: '#e0f2fe',
+                        500: '#0ea5e9', // Sky blue-ish for calm harmony
+                        600: '#0284c7',
+                        900: '#0c4a6e',
+                    },
+                    plat: {
+                        ios: '#1C1C1E',
+                        android: '#01875F',
+                    },
+                    sentiment: {
+                        pos: '#10b981',
+                        neg: '#ef4444',
+                        neu: '#f59e0b',
+                    }
+                }
+            }
+        }
+    }
+</script>
+
+<style>
+    /* [추가] 폰트 정의 */
+    @font-face {
+    font-family: 'Pretendard';
+    src: url('https://cdn.jsdelivr.net/gh/projectnoonnu/pretendard@1.0/Pretendard-Regular.woff2') format('woff2');
+    font-weight: 400;
+    font-display: swap;
+}
+
+    /* Base & Reset */
+    body {
+        /* [변경] 폰트 적용 */
+        font-family: 'Pretendard', "Noto Sans KR", sans-serif;
+        background-color: #f8fafc; /* Warm neutral light gray */
+        color: #334155;
+    }
+    
+    /* Custom Scrollbar for internal containers */
+    .custom-scrollbar::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+        background: #f1f5f9; 
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+        background: #cbd5e1; 
+        border-radius: 3px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+        background: #94a3b8; 
+    }
+
+    /* Chart Container Rules (Strict Adherence) */
+    .chart-container {
+        position: relative;
+        width: 100%;
+        max-width: 100%; /* Ensure it fills the grid cell but respects padding */
+        height: 300px; /* Base height */
+        max-height: 350px;
+        margin-left: auto;
+        margin-right: auto;
+    }
+    
+    @media (min-width: 1280px) {
+        .chart-container {
+            height: 350px;
+        }
+    }
+    
+    /* [수정] Table Row Styling (Striped & Hover) */
+    .review-row {
+        transition: background-color 0.2s ease;
+        border-bottom: 1px solid #f1f5f9; /* border-slate-100 */
+    }
+    
+    /* 짝수 번째 행 */
+    .review-row:nth-child(even) {
+        background-color: #fff0f0;
+    }
+    
+    /* 홀수 번째 행 */
+    .review-row:nth-child(odd) {
+        background-color: #ffffff;
+    }
+
+    /* 마우스 올렸을 때: 조금 더 진한 효과 */
+    .review-row:hover {
+        background-color: #fefce8 !important; /* Tailwind: bg-yellow-50, 중요도 높임 */
+        transform: translateY(-1px);
+        box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+        z-index: 1; /* 호버 시 다른 행보다 위로 */
+        position: relative;
+    }
+</style>
